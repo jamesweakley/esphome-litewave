@@ -207,6 +207,39 @@ struct DiscoveredLight {
     bool is_tcp{false};
 };
 
+// Instance names look like "Nanoleaf DL 5D5-0815" or "Nanoleaf A19 1C7". Match the target
+// against the whole trailing token or one of its '-' separated parts, or an exact TXT
+// id/eui64/eui value. Substring matching is deliberately avoided: short ids like "5D5"
+// otherwise collide with other lights' EUI64s (e.g. 8C6FB9FFFE25D53D).
+static bool mdns_result_matches(const mdns_result_t *r, const std::string &target_upper) {
+    std::string inst = r->instance_name ? r->instance_name : "";
+    for (auto &c : inst) c = toupper((unsigned char)c);
+
+    if (inst == target_upper) return true;
+
+    size_t sp = inst.rfind(' ');
+    std::string last = sp == std::string::npos ? inst : inst.substr(sp + 1);
+    if (last == target_upper) return true;
+
+    size_t start = 0;
+    while (start <= last.size()) {
+        size_t dash = last.find('-', start);
+        std::string part = last.substr(start, dash == std::string::npos ? std::string::npos : dash - start);
+        if (part == target_upper) return true;
+        if (dash == std::string::npos) break;
+        start = dash + 1;
+    }
+
+    for (size_t t = 0; t < r->txt_count; t++) {
+        std::string key = r->txt[t].key ? r->txt[t].key : "";
+        if (key != "id" && key != "eui64" && key != "eui") continue;
+        std::string val = r->txt[t].value ? r->txt[t].value : "";
+        for (auto &c : val) c = toupper((unsigned char)c);
+        if (val == target_upper) return true;
+    }
+    return false;
+}
+
 static bool query_and_match_mdns(const char *service_type, const char *proto,
                                   uint32_t total_timeout_ms, const std::string &target_id,
                                   DiscoveredLight &out) {
@@ -228,8 +261,6 @@ static bool query_and_match_mdns(const char *service_type, const char *proto,
             mdns_result_t *r = results;
             while (r) {
                 std::string inst = r->instance_name ? r->instance_name : "";
-                std::string inst_upper = inst;
-                for (auto &c : inst_upper) c = toupper((unsigned char)c);
 
                 bool already_seen = false;
                 for (const auto &s : seen_instances) {
@@ -240,35 +271,26 @@ static bool query_and_match_mdns(const char *service_type, const char *proto,
                     ESP_LOGI(TAG, "  Found mDNS device: '%s'", inst.c_str());
                 }
 
-                // Check if instance name ends with target_id, contains " <target_id>", or contains target_id
-                bool match = false;
-                if (inst_upper == target_upper ||
-                    inst_upper.find(" " + target_upper) != std::string::npos ||
-                    inst_upper.find("-" + target_upper) != std::string::npos ||
-                    (inst_upper.length() >= target_upper.length() &&
-                     inst_upper.rfind(target_upper) == inst_upper.length() - target_upper.length()) ||
-                    inst_upper.find(target_upper) != std::string::npos) {
-                    match = true;
-                }
-
-                // Also check TXT properties
-                for (size_t t = 0; t < r->txt_count && !match; t++) {
-                    std::string key = r->txt[t].key ? r->txt[t].key : "";
-                    std::string val = r->txt[t].value ? r->txt[t].value : "";
-                    std::string val_upper = val;
-                    for (auto &c : val_upper) c = toupper((unsigned char)c);
-
-                    if ((key == "id" || key == "eui64" || key == "eui") &&
-                        (val_upper == target_upper ||
-                         (val_upper.length() >= target_upper.length() &&
-                          val_upper.rfind(target_upper) == val_upper.length() - target_upper.length()) ||
-                         val_upper.find(target_upper) != std::string::npos)) {
-                        match = true;
-                        break;
+                if (mdns_result_matches(r, target_upper)) {
+                    // Refuse to guess if more than one distinct light matches the target id
+                    std::vector<std::string> matched;
+                    for (mdns_result_t *o = results; o; o = o->next) {
+                        std::string oname = o->instance_name ? o->instance_name : "";
+                        if (oname.empty() || !mdns_result_matches(o, target_upper)) continue;
+                        bool dup = false;
+                        for (const auto &m : matched) {
+                            if (m == oname) { dup = true; break; }
+                        }
+                        if (!dup) matched.push_back(oname);
                     }
-                }
+                    if (matched.size() > 1) {
+                        ESP_LOGE(TAG, "  Target '%s' is ambiguous (%d lights match); use the full id, e.g. '%s':",
+                                 target_id.c_str(), (int)matched.size(), matched[0].c_str());
+                        for (const auto &m : matched) ESP_LOGE(TAG, "    '%s'", m.c_str());
+                        mdns_query_results_free(results);
+                        return false;
+                    }
 
-                if (match) {
                     mdns_ip_addr_t *a = r->addr;
                     int ip_count = 0;
                     while (a) {
